@@ -1,0 +1,16 @@
+name: "streak-limiter"
+
+services:
+  toolchain:
+    build:
+      context: "."
+      dockerfile: "Containerfile"
+      args:
+        - "HOST_UID"
+      labels:
+        - "project=streak-limiter"
+    image: "streak-limiter-toolchain:dev"
+    init: true
+    network_mode: "none"
+    volumes:
+      - ".:/work"

@@ -1,11 +1,21 @@
-#include "bzfsAPI.h"
-#include <unordered_map>
+#include <algorithm>
+#include <bzfsAPI.h>
+#include <charconv>
+#include <cstddef>
+#include <optional>
+#include <ranges>
 #include <string>
-#include <cstdlib>
-#include <cctype>
+#include <string_view>
+#include <system_error>
+#include <unordered_map>
 
 namespace {
-  class StreakLimiter : public bz_Plugin {
+  struct Streaks {
+    int kills = 0;
+    int deaths = 0;
+  };
+
+  class StreakLimiter final : public bz_Plugin {
   public:
     const char *Name() override;
 
@@ -16,52 +26,102 @@ namespace {
     void Event(bz_EventData *eventData) override;
 
   private:
-    bool limitKill = false;
-    bool limitDeath = false;
-    int maxKillStreak = 0;
-    int maxDeathStreak = 0;
+    void setLimit(std::string_view limit);
 
-    std::unordered_map<int, int> killStreaks;
-    std::unordered_map<int, int> deathStreaks;
+    void onDeath(const bz_PlayerDieEventData_V1 &death);
+
+    std::optional<int> maxKills;
+    std::optional<int> maxDeaths;
+    std::unordered_map<int, Streaks> streaks;
   };
+
+  std::string_view trim(const std::string_view text) {
+    const std::size_t start = std::min(text.find_first_not_of(' '), text.size());
+    return text.substr(start, text.find_last_not_of(' ') + 1 - start);
+  }
+
+  std::optional<int> parseCount(const std::string_view text) {
+    int count = 0;
+    const auto [end, error] = std::from_chars(text.begin(), text.end(), count);
+
+    if (error != std::errc{} || end != text.end() || count < 0) {
+      return std::nullopt;
+    }
+
+    return count;
+  }
+
+  bool isExceeded(const std::optional<int> limit, const int streak) {
+    return limit.has_value() && streak > *limit;
+  }
+
+  bool isKilledByPlayer(const bz_PlayerDieEventData_V1 &death) {
+    return death.killerTeam != eNoTeam;
+  }
+
+  bool isTeamKill(const bz_PlayerDieEventData_V1 &death) {
+    return death.killerTeam == death.team && death.team != eRogueTeam && bz_getGameType() != eOpenFFAGame;
+  }
+
+  void offsetTeamScores(const bz_PlayerDieEventData_V1 &death) {
+    const bz_eGameType gameType = bz_getGameType();
+
+    if (gameType != eFFAGame && gameType != eOpenFFAGame) {
+      return;
+    }
+
+    if (death.killerTeam == death.team) {
+      if (death.team != eRogueTeam) {
+        bz_incrementTeamLosses(death.team, -2);
+      }
+      return;
+    }
+
+    if (death.killerTeam != eRogueTeam) {
+      bz_incrementTeamWins(death.killerTeam, -1);
+    }
+
+    if (death.team != eRogueTeam) {
+      bz_incrementTeamLosses(death.team, -1);
+    }
+  }
+
+  void offsetScores(const bz_PlayerDieEventData_V1 &death) {
+    bz_incrementPlayerWins(death.killerID, -1);
+    bz_incrementPlayerLosses(death.playerID, -1);
+    offsetTeamScores(death);
+  }
+
+  void announce(const bz_PlayerDieEventData_V1 &death, const int player, const std::string_view streak) {
+    const std::string message = std::string{bz_getPlayerCallsign(player)}
+                                    .append(" reached the ")
+                                    .append(streak)
+                                    .append(" streak limit, K/D is unchanged!");
+
+    if (isKilledByPlayer(death)) {
+      bz_sendTextMessage(BZ_SERVER, death.killerID, message.c_str());
+    }
+
+    bz_sendTextMessage(BZ_SERVER, death.playerID, message.c_str());
+  }
 }
 
 BZ_PLUGIN(StreakLimiter)
 
 const char *StreakLimiter::Name() {
-  return "StreakLimiter 0.1.0";
+  return PLUGIN_NAME;
 }
 
 void StreakLimiter::Init(const char *config) {
+  for (const auto part : std::string_view{config} | std::views::split(':')) {
+    if (const std::string_view limit = trim(std::string_view{part}); !limit.empty()) {
+      setLimit(limit);
+    }
+  }
+
   Register(bz_ePlayerDieEvent);
   Register(bz_ePlayerJoinEvent);
   Register(bz_ePlayerPartEvent);
-
-  if (!config || strlen(config) == 0) {
-    return;
-  }
-
-  bz_APIStringList list;
-  list.tokenize(config, ":");
-
-  for (unsigned int i = 0; i < list.size(); i++) {
-    const char *token = bz_trim(list.get(i).c_str());
-
-    if (!token || strlen(token) < 2) {
-      continue;
-    }
-
-    const char type = std::toupper(token[0]);
-    const int value = std::atoi(token + 1);
-
-    if (type == 'K') {
-      limitKill = true;
-      maxKillStreak = value;
-    } else if (type == 'D') {
-      limitDeath = true;
-      maxDeathStreak = value;
-    }
-  }
 }
 
 void StreakLimiter::Cleanup() {
@@ -69,73 +129,56 @@ void StreakLimiter::Cleanup() {
 }
 
 void StreakLimiter::Event(bz_EventData *eventData) {
-  if (eventData->eventType == bz_ePlayerJoinEvent || eventData->eventType == bz_ePlayerPartEvent) {
-    const auto *data = static_cast<bz_PlayerJoinPartEventData_V1 *>(eventData);
-    if (!data) return;
+  if (const auto *death = dynamic_cast<const bz_PlayerDieEventData_V1 *>(eventData); death != nullptr) {
+    onDeath(*death);
+  } else if (const auto *player = dynamic_cast<const bz_PlayerJoinPartEventData_V1 *>(eventData); player != nullptr) {
+    streaks.erase(player->playerID);
+  }
+}
 
-    if (eventData->eventType == bz_ePlayerJoinEvent) {
-      killStreaks[data->playerID] = 0;
-      deathStreaks[data->playerID] = 0;
-    } else {
-      killStreaks.erase(data->playerID);
-      deathStreaks.erase(data->playerID);
-    }
+void StreakLimiter::setLimit(const std::string_view limit) {
+  const char type = limit.front();
+  const std::optional<int> count = parseCount(trim(limit.substr(1)));
+
+  if (count.has_value() && (type == 'K' || type == 'k')) {
+    maxKills = count;
+  } else if (count.has_value() && (type == 'D' || type == 'd')) {
+    maxDeaths = count;
+  } else {
+    const std::string warning = std::string{PLUGIN_NAME}.append(": ignoring the invalid limit ").append(limit);
+    bz_debugMessage(0, warning.c_str());
+  }
+}
+
+void StreakLimiter::onDeath(const bz_PlayerDieEventData_V1 &death) {
+  if (death.killerID == death.playerID || isTeamKill(death)) {
     return;
   }
 
-  if (eventData->eventType != bz_ePlayerDieEvent) {
-    return;
+  Streaks &victim = streaks[death.playerID];
+  victim.kills = 0;
+  ++victim.deaths;
+
+  bool killsExceeded = false;
+
+  if (isKilledByPlayer(death)) {
+    Streaks &killer = streaks[death.killerID];
+    killer.deaths = 0;
+    ++killer.kills;
+    killsExceeded = isExceeded(maxKills, killer.kills);
   }
 
-  const auto *data = static_cast<bz_PlayerDieEventData_V2 *>(eventData);
-  if (!data) return;
+  const bool deathsExceeded = isExceeded(maxDeaths, victim.deaths);
 
-  const int victimID = data->playerID;
-  const int killerID = data->killerID;
-
-  if (killerID < 0 || victimID < 0) {
-    return;
+  if (killsExceeded || deathsExceeded) {
+    offsetScores(death);
   }
 
-  if (killerID == victimID) {
-    return;
+  if (killsExceeded) {
+    announce(death, death.killerID, "kill");
   }
 
-  if (data->killerTeam == data->team && data->killerTeam != eRogueTeam) {
-    return;
-  }
-
-  killStreaks[killerID]++;
-  deathStreaks[killerID] = 0;
-
-  deathStreaks[victimID]++;
-  killStreaks[victimID] = 0;
-
-  const bool nullifyKill = (limitKill && killStreaks[killerID] > maxKillStreak);
-  const bool nullifyDeath = (limitDeath && deathStreaks[victimID] > maxDeathStreak);
-
-  if (!nullifyKill && !nullifyDeath) {
-    return;
-  }
-
-  bz_incrementPlayerWins(killerID, -1);
-  bz_incrementPlayerLosses(victimID, -1);
-
-  const bz_eGameType gameType = bz_getGameType();
-  if (gameType == eFFAGame || gameType == eOpenFFAGame) {
-    bz_incrementTeamWins(data->killerTeam, -1);
-    bz_incrementTeamLosses(data->team, -1);
-  }
-
-  if (nullifyKill) {
-    const char *killerName = bz_getPlayerCallsign(killerID);
-    bz_sendTextMessagef(BZ_SERVER, killerID, "%s reached the kill streak limit, K/D is unchanged!", killerName);
-    bz_sendTextMessagef(BZ_SERVER, victimID, "%s reached the kill streak limit, K/D is unchanged!", killerName);
-  }
-
-  if (nullifyDeath) {
-    const char *victimName = bz_getPlayerCallsign(victimID);
-    bz_sendTextMessagef(BZ_SERVER, killerID, "%s reached the death streak limit, K/D is unchanged!", victimName);
-    bz_sendTextMessagef(BZ_SERVER, victimID, "%s reached the death streak limit, K/D is unchanged!", victimName);
+  if (deathsExceeded) {
+    announce(death, death.playerID, "death");
   }
 }
